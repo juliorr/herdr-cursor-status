@@ -39,7 +39,7 @@ rm -rf ~/.config/herdr-app/mods/cursor-status
 | `sessionStart`       | `idle`                                     |
 | `beforeSubmitPrompt` | `working`                                  |
 | `postToolUse`        | `working`                                  |
-| `stop`               | `idle`, or `error` when the turn failed    |
+| `stop`               | `idle`; `working` while a background subagent still runs; `error` when the turn failed |
 | `sessionEnd`         | `clear` (the terminal stops being an agent) |
 
 Each report is `ESC ]7501;state=<state>:app=cursor ESC \`, written to the
@@ -55,8 +55,11 @@ that terminal.
   `~/.cursor/hooks.json.cursor-status-backup` (once; later installs keep it).
   Running `install` again changes nothing. `uninstall` removes only its own
   entries. A `hooks.json` that isn't valid JSON is left alone and reported.
-- Nothing else. The hook reads Cursor's payload on stdin, writes the report
-  to the terminal and exits 0. It never prints to stdout, never reaches the
+- `$TMPDIR/herdr-cursor-status/<session>/`: one empty file per background
+  subagent still running, removed once it ends or the session ends.
+- Nothing else. The hook reads Cursor's payload on stdin (and, on `stop`,
+  the transcripts of those subagents), writes the report to the terminal
+  and exits 0. It never prints to stdout, never reaches the
   network and does nothing outside a Herdr terminal (no `HC_TERMINAL_ID`).
 
 ## Limits
@@ -67,6 +70,13 @@ that terminal.
   permission decision from their output, and this add-on stays out of
   those so your own approvals are never affected. A terminal waiting on
   you shows as working.
+- No hook fires when a background subagent ends. The hook notes each
+  background `Task` it sees in `postToolUse` (one empty file per agent
+  under `$TMPDIR/herdr-cursor-status/<session>/`), and on `stop` reads that
+  subagent's transcript (`subagents/<id>.jsonl` next to `transcript_path`):
+  until it ends in `turn_ended`, the terminal stays working. When the
+  subagent ends, Cursor runs a follow-up turn whose `stop` turns the
+  terminal idle. `sessionEnd` forgets the session.
 - Hooks are read when `cursor-agent` starts: restart running sessions after
   installing.
 - macOS and Linux only (it writes to a Unix tty).

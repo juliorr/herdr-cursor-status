@@ -14,9 +14,9 @@
 // The hook never prints to stdout and only uses events that take no
 // permission decision, so the person's own approvals are never touched.
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync, copyFileSync, renameSync, chmodSync, statSync, realpathSync, openSync, writeSync, closeSync, constants } from "node:fs";
+import { readFileSync, writeFileSync, existsSync, mkdirSync, copyFileSync, renameSync, chmodSync, statSync, fstatSync, readdirSync, rmSync, realpathSync, openSync, readSync, writeSync, closeSync, constants } from "node:fs";
 import { execFileSync } from "node:child_process";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -32,14 +32,15 @@ export const osc = (state) => `\x1b]7501;state=${state}:app=${APP}\x1b\\`;
 /**
  * The 7501 state for a Cursor event, or null for one we don't report.
  * `stop` ends a turn: idle (Herdr shows it as done until the person looks),
- * or error when Cursor says the turn failed. `sessionEnd` clears the report.
+ * working while a background subagent still runs, or error when Cursor says
+ * the turn failed. `sessionEnd` clears the report.
  */
-export function stateFor(event, payload) {
+export function stateFor(event, payload, { subagentRunning = false } = {}) {
   switch (event) {
     case "sessionStart": return "idle";
     case "beforeSubmitPrompt":
     case "postToolUse": return "working";
-    case "stop": return payload?.status === "error" ? "error" : "idle";
+    case "stop": return payload?.status === "error" ? "error" : subagentRunning ? "working" : "idle";
     case "sessionEnd": return "clear";
     default: return null;
   }
@@ -102,10 +103,83 @@ function report(state) {
   }
 }
 
+/** The last line of a file (from its final 4 KiB), or null when it can't be read. */
+function lastLine(path) {
+  try {
+    const fd = openSync(path, "r");
+    try {
+      const size = fstatSync(fd).size;
+      const buf = Buffer.alloc(Math.min(size, 4096));
+      readSync(fd, buf, 0, buf.length, size - buf.length);
+      return buf.toString("utf8").trimEnd().split("\n").pop();
+    } finally { closeSync(fd); }
+  } catch { return null; }
+}
+
+const endsTurn = (line) => { try { return JSON.parse(line).type === "turn_ended"; } catch { return false; } };
+
+const safeId = (s) => (typeof s === "string" && /^[\w-]+$/.test(s) ? s : null);
+
+/** The agent id of the background subagent a `postToolUse` just started, or null. */
+function backgroundAgentId(payload) {
+  if (payload?.tool_name !== "Task") return null;
+  let out = payload.tool_output;
+  if (typeof out === "string") { try { out = JSON.parse(out); } catch { return null; } }
+  return out?.isBackground ? safeId(out.agentId) : null;
+}
+
+/**
+ * Background subagents a session started: one empty file per agent id, so
+ * parallel hooks never rewrite a shared file. Cursor's `stop` ends only the
+ * parent's turn and no hook fires when a background subagent ends, so this is
+ * how `stop` knows one is still running.
+ */
+const pendingDir = (session) => join(tmpdir(), "herdr-cursor-status", session);
+
+/**
+ * A subagent is done once `<session>/subagents/<id>.jsonl` ends with a
+ * `turn_ended` record. Cursor creates that file some time after the subagent
+ * starts, so a missing one means still running.
+ */
+function subagentDone(transcriptPath, id) {
+  const line = lastLine(join(dirname(transcriptPath), "subagents", `${id}.jsonl`));
+  return line !== null && endsTurn(line);
+}
+
+/** Forgets the session's ended background subagents; true while any still runs. */
+function subagentRunning(session, transcriptPath) {
+  if (typeof transcriptPath !== "string") return false;
+  const dir = pendingDir(session);
+  let ids;
+  try { ids = readdirSync(dir); } catch { return false; }
+  let running = false;
+  for (const id of ids) {
+    if (subagentDone(transcriptPath, id)) rmSync(join(dir, id), { force: true });
+    else running = true;
+  }
+  if (!running) rmSync(dir, { recursive: true, force: true });
+  return running;
+}
+
+/** Tracks background subagents for `stop`; true when `stop` finds one still running. */
+function track(event, payload) {
+  const session = safeId(payload?.session_id ?? payload?.conversation_id);
+  if (!session) return false;
+  try {
+    const id = event === "postToolUse" && backgroundAgentId(payload);
+    if (id) {
+      mkdirSync(pendingDir(session), { recursive: true });
+      writeFileSync(join(pendingDir(session), id), "");
+    }
+    if (event === "sessionEnd") rmSync(pendingDir(session), { recursive: true, force: true });
+    return event === "stop" && subagentRunning(session, payload.transcript_path);
+  } catch { return false; }
+}
+
 async function hook([event]) {
   const payload = await readPayload();
   if (!process.env.HC_TERMINAL_ID) return;
-  const state = stateFor(event, payload);
+  const state = stateFor(event, payload, { subagentRunning: track(event, payload) });
   if (state) report(state);
 }
 
