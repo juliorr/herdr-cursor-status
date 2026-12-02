@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { osc, stateFor, EVENTS } from "../mods/cursor-status/status.mjs";
+import { osc, stateFor, EVENTS, launcherTty } from "../mods/cursor-status/status.mjs";
 
 const SCRIPT = resolve("mods/cursor-status/status.mjs");
 const ESC = "\x1b";
@@ -100,6 +100,27 @@ test("malformed or empty stdin still reports and exits 0", () => {
     assert.equal(r.stdout, "");
     assert.equal(r.written, `${ESC}]7501;state=idle:app=cursor${ESC}\\`);
   }
+});
+
+// Ancestors of a hook, nearest first, as measured on Linux: Cursor runs each hook
+// through a shell in a new process group, under the cursor-agent that owns it.
+const WRAPPER = { pgid: "2654605", tty: "?" };
+const AGENT = { pgid: "2653334", tty: "pts/3" };
+const TERMINAL = { pgid: "2653308", tty: "pts/3" };
+
+test("a hook reports to the tty of the cursor-agent that ran it", () => {
+  assert.equal(launcherTty("2654605", [WRAPPER, AGENT, TERMINAL]), "/dev/pts/3");
+  assert.equal(launcherTty("501", [{ pgid: "501", tty: "??" }, { pgid: "77", tty: "ttys003" }]), "/dev/ttys003", "macOS ps");
+});
+
+test("a nested cursor session without a tty reports nothing, not to an outer agent's tty", () => {
+  const nested = [{ pgid: "2656771", tty: "?" }, { pgid: "2655458", tty: "?" }, { pgid: "2655458", tty: "?" }, AGENT, TERMINAL];
+  assert.equal(launcherTty("2656771", nested), null);
+});
+
+test("no ancestor outside the hook's group reports nothing", () => {
+  assert.equal(launcherTty("9", [{ pgid: "9", tty: "pts/1" }]), null);
+  assert.equal(launcherTty("9", []), null);
 });
 
 test("hook without an event exits 0 quietly", () => {

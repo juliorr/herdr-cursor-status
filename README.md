@@ -43,9 +43,11 @@ rm -rf ~/.config/herdr-app/mods/cursor-status
 | `sessionEnd`         | `clear` (the terminal stops being an agent) |
 
 Each report is `ESC ]7501;state=<state>:app=cursor ESC \`, written to the
-terminal (`/dev/tty`, else the tty of the nearest parent process that has
-one). Herdr shows an `idle` after `working` as **done** until you look at
-that terminal.
+terminal (`/dev/tty`, else the tty of the `cursor-agent` that ran the hook).
+A Cursor session that a program inside the terminal starts on its own
+(`cursor-agent -p`, the Cursor SDK) has no tty, so it reports nothing and
+leaves the terminal's agent alone. Herdr shows an `idle` after `working` as
+**done** until you look at that terminal.
 
 ## What it touches
 

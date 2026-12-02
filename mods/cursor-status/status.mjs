@@ -64,19 +64,38 @@ function readPayload() {
   });
 }
 
-/** Ttys of our ancestors (`ps`), for when the hook runs without a controlling terminal. */
-function ancestorTtys() {
-  const ttys = [];
-  let pid = process.ppid;
-  for (let i = 0; i < 6 && pid > 1; i++) {
-    let out;
-    try { out = execFileSync("ps", ["-o", "tty=,ppid=", "-p", String(pid)], { encoding: "utf8", timeout: 500, stdio: ["ignore", "pipe", "ignore"] }).trim(); }
-    catch { break; }
-    const [tty, ppid] = out.split(/\s+/);
-    if (tty && /\d/.test(tty) && !tty.includes("?")) ttys.push(tty.startsWith("/dev/") ? tty : `/dev/${tty}`);
-    pid = Number(ppid);
+/** `ps` row for a process: its process group, tty and parent; null when it's gone. */
+function psRow(pid) {
+  try {
+    const [pgid, tty, ppid] = execFileSync("ps", ["-o", "pgid=,tty=,ppid=", "-p", String(pid)], { encoding: "utf8", timeout: 500, stdio: ["ignore", "pipe", "ignore"] }).trim().split(/\s+/);
+    return { pgid, tty, ppid: Number(ppid) };
+  } catch { return null; }
+}
+
+/**
+ * The tty of the program that ran this hook, for when the hook has no
+ * controlling terminal. Cursor runs each hook through a shell in a new process
+ * group, so that program is the first ancestor outside the hook's group: the
+ * cursor-agent. A cursor session started inside the terminal (`cursor-agent -p`,
+ * the Cursor SDK) has no tty, and its hooks must not reach the outer agent's.
+ */
+export function launcherTty(ownGroup, ancestors) {
+  const launcher = ancestors.find((a) => a.pgid !== ownGroup);
+  const tty = launcher?.tty;
+  if (!tty || !/\d/.test(tty) || tty.includes("?")) return null;
+  return tty.startsWith("/dev/") ? tty : `/dev/${tty}`;
+}
+
+/** Our ancestors (`ps`), nearest first, at most 6. */
+function ancestors() {
+  const list = [];
+  for (let pid = process.ppid; list.length < 6 && pid > 1;) {
+    const row = psRow(pid);
+    if (!row) break;
+    list.push(row);
+    pid = row.ppid;
   }
-  return [...new Set(ttys)];
+  return list;
 }
 
 function writeTo(path, text, flags) {
@@ -97,9 +116,9 @@ function report(state) {
   }
   const flags = constants.O_WRONLY | (constants.O_NOCTTY ?? 0);
   try { writeTo("/dev/tty", text, flags); return; } catch { /* no controlling terminal */ }
-  for (const tty of ancestorTtys()) {
-    try { writeTo(tty, text, flags); return; } catch { /* next */ }
-  }
+  const own = psRow(process.pid);
+  const tty = own && launcherTty(own.pgid, ancestors());
+  if (tty) try { writeTo(tty, text, flags); } catch { /* tolerated */ }
 }
 
 async function hook([event]) {
